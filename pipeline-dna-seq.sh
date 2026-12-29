@@ -1,79 +1,85 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Paired-end WGS: Trimmomatic -> BWA-MEM -> samtools sort -> GATK HaplotypeCaller.
+set -euo pipefail
 
-# ------------------ CONFIGURATION ------------------
+usage() {
+    cat <<'USAGE'
+Usage: pipeline-dna-seq.sh --ref genome.fna --fastq-dir DIR [options]
 
-# Reference genome FASTA file (used for indexing and variant calling)
-REF_GENOME="/media/khanle/Untitled/Monodon/P.mon_ref/GCF_015228065.2_NSTDA_Pmon_1_genomic.fna"
+Required:
+  --ref FILE        Reference genome FASTA (uncompressed)
+  --fastq-dir DIR   Directory with <sample>_1.fastq.gz and <sample>_2.fastq.gz
 
-# Data directories
-INPUT_DIR="/media/khanle/Untitled/Monodon/DNA_seq/PRJNA1056855/fastq"
-TRIM_DIR="$INPUT_DIR/../trimmed"
-MAP_DIR="$INPUT_DIR/../mapped"
-VCF_DIR="$INPUT_DIR/../vcf"
+Options:
+  --out DIR         Output directory (default: results)
+  --adapters FILE   Adapter FASTA for Trimmomatic (e.g. TruSeq3-PE.fa);
+                    without it only quality trimming is done
+  --threads N       Threads (default: 4)
+USAGE
+}
+die() { echo "ERROR: $*" >&2; exit 1; }
 
-# Activate Conda environment containing bwa, samtools, gatk
-source /home/khanle/miniconda3/bin/activate
-conda activate dna_env
+REF="" FASTQ_DIR="" ADAPTERS="" OUT="results" THREADS=4
 
-# Create directories if they do not exist
+while [[ $# -gt 0 ]]; do
+    case "$1" in -h|--help) usage; exit 0 ;; esac
+    [[ $# -ge 2 ]] || die "Missing value for $1"
+    case "$1" in
+        --ref) REF=$2 ;;
+        --fastq-dir) FASTQ_DIR=$2 ;;
+        --out) OUT=$2 ;;
+        --adapters) ADAPTERS=$2 ;;
+        --threads) THREADS=$2 ;;
+        *) usage >&2; die "Unknown option: $1" ;;
+    esac
+    shift 2
+done
+
+[[ -n "$REF" && -n "$FASTQ_DIR" ]] || { usage >&2; die "Missing required option"; }
+[[ -f "$REF" ]] || die "File not found: $REF"
+[[ -z "$ADAPTERS" || -f "$ADAPTERS" ]] || die "File not found: $ADAPTERS"
+for t in trimmomatic bwa samtools gatk; do command -v "$t" >/dev/null || die "$t is not on PATH"; done
+
+# Check every pair before starting hours of work.
+shopt -s nullglob
+SAMPLES=()
+for r1 in "$FASTQ_DIR"/*_1.fastq.gz; do
+    s=$(basename "$r1" _1.fastq.gz)
+    [[ -f "$FASTQ_DIR/${s}_2.fastq.gz" ]] || die "Missing R2 file for sample $s"
+    SAMPLES+=("$s")
+done
+[[ ${#SAMPLES[@]} -gt 0 ]] || die "No *_1.fastq.gz files in $FASTQ_DIR"
+
+TRIM_DIR="$OUT/trimmed" MAP_DIR="$OUT/mapped" VCF_DIR="$OUT/vcf"
 mkdir -p "$TRIM_DIR" "$MAP_DIR" "$VCF_DIR"
 
-# ------------------ BWA: Index the reference genome (run once) ------------------
+# ------------------ Reference indexes (created once) ------------------
+[[ -f "$REF.bwt" ]] || bwa index "$REF"
+[[ -f "$REF.fai" ]] || samtools faidx "$REF"
+DICT="${REF%.*}.dict"
+[[ -f "$DICT" ]] || gatk CreateSequenceDictionary -R "$REF" -O "$DICT"
 
-if [[ ! -f "${REF_GENOME}.bwt" ]]; then
-    echo "Indexing the reference genome with BWA..."
-    bwa index "$REF_GENOME"
-fi
+STEPS=(LEADING:3 TRAILING:3 SLIDINGWINDOW:4:20 MINLEN:50)
+[[ -z "$ADAPTERS" ]] || STEPS=("ILLUMINACLIP:$ADAPTERS:2:30:10" "${STEPS[@]}")
 
-# ------------------ BWA MEM: Mapping paired-end reads ------------------
+for s in "${SAMPLES[@]}"; do
+    echo "[$s] Trimming"
+    trimmomatic PE -phred33 -threads "$THREADS" \
+        "$FASTQ_DIR/${s}_1.fastq.gz" "$FASTQ_DIR/${s}_2.fastq.gz" \
+        "$TRIM_DIR/${s}_1_paired.fastq.gz" "$TRIM_DIR/${s}_1_unpaired.fastq.gz" \
+        "$TRIM_DIR/${s}_2_paired.fastq.gz" "$TRIM_DIR/${s}_2_unpaired.fastq.gz" \
+        "${STEPS[@]}"
 
-for file in "$TRIM_DIR"/*_1_paired.fastq.gz; do
-    base=$(basename "$file" _1_paired.fastq.gz)
-    R1="$TRIM_DIR/${base}_1_paired.fastq.gz"
-    R2="$TRIM_DIR/${base}_2_paired.fastq.gz"
-    OUT_BAM="$MAP_DIR/${base}_sorted.bam"
+    echo "[$s] Mapping"
+    BAM="$MAP_DIR/${s}_sorted.bam"
+    # GATK requires a read group; SM becomes the sample name in the VCF.
+    bwa mem -t "$THREADS" -R "@RG\tID:${s}\tSM:${s}\tLB:${s}\tPL:ILLUMINA" "$REF" \
+        "$TRIM_DIR/${s}_1_paired.fastq.gz" "$TRIM_DIR/${s}_2_paired.fastq.gz" |
+        samtools sort -@ "$THREADS" -o "$BAM" -
+    samtools index "$BAM"
 
-    # Check if R2 file exists
-    if [[ ! -f "$R2" ]]; then
-        echo "Warning: Missing R2 file for sample $base, skipping..."
-        continue
-    fi
-
-    echo "Mapping sample: $base"
-
-    # Align reads with BWA MEM, convert to BAM, and sort
-    bwa mem -t 4 "$REF_GENOME" "$R1" "$R2" | \
-        samtools view -bS - | \
-        samtools sort -o "$OUT_BAM"
-
-    # Index the sorted BAM file
-    samtools index "$OUT_BAM"
+    echo "[$s] Calling variants"
+    gatk HaplotypeCaller -R "$REF" -I "$BAM" -O "$VCF_DIR/${s}.vcf.gz"
 done
 
-# ------------------ GATK: Variant Calling ------------------
-
-# Create FASTA index file if not present
-if [[ ! -f "${REF_GENOME}.fai" ]]; then
-    echo "Creating FASTA index with samtools..."
-    samtools faidx "$REF_GENOME"
-fi
-
-# Create sequence dictionary for GATK if not present
-DICT="${REF_GENOME%.*}.dict"
-if [[ ! -f "$DICT" ]]; then
-    echo "Creating sequence dictionary with GATK..."
-    gatk CreateSequenceDictionary -R "$REF_GENOME" -O "$DICT"
-fi
-
-# Call variants for each BAM file using GATK HaplotypeCaller
-for BAM_FILE in "$MAP_DIR"/*.bam; do
-    SAMPLE=$(basename "$BAM_FILE" _sorted.bam)
-    echo "Calling variants for sample: $SAMPLE"
-
-    gatk HaplotypeCaller \
-        -R "$REF_GENOME" \
-        -I "$BAM_FILE" \
-        -O "$VCF_DIR/${SAMPLE}.vcf.gz"
-done
-
-echo "Pipeline completed successfully."
+echo "Done: ${#SAMPLES[@]} sample(s), VCFs in $VCF_DIR"
